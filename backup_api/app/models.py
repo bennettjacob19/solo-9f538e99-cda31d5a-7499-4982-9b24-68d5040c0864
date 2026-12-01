@@ -3,8 +3,10 @@
 状态机：
   作业 job：RUNNING -> SUCCEEDED / FAILED
   表 table：PENDING -> EXPORTING -> DONE
-                     \-> FAILED（断线）-> EXPORTING（补读）-> DONE
-                                       \-> FAILED（窗口到期/快照失效，整单失败）
+                     \\-> FAILED（断线）-> EXPORTING（补读）-> DONE
+                                       \\-> FAILED（窗口到期/快照失效，整单失败）
+
+模型可序列化为 JSON 落盘、重启后 from_dict 重建，因此核对与下载不依赖进程内存。
 """
 from __future__ import annotations
 
@@ -69,6 +71,33 @@ class TableState:
     def is_done(self) -> bool:
         return self.status is TableStatus.DONE
 
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "table_name": self.table_name,
+            "status": self.status.value,
+            "csv_path": self.csv_path,
+            "rows_exported": self.rows_exported,
+            "bytes_exported": self.bytes_exported,
+            "attempts": self.attempts,
+            "last_error": self.last_error,
+            "failed_at": self.failed_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TableState":
+        return cls(
+            name=data["name"],
+            table_name=data["table_name"],
+            status=TableStatus(data["status"]),
+            csv_path=data.get("csv_path"),
+            rows_exported=data.get("rows_exported", 0),
+            bytes_exported=data.get("bytes_exported", 0),
+            attempts=data.get("attempts", 0),
+            last_error=data.get("last_error"),
+            failed_at=data.get("failed_at"),
+        )
+
 
 @dataclass
 class BackupJob:
@@ -76,12 +105,20 @@ class BackupJob:
     status: JobStatus = JobStatus.RUNNING
     snapshot_id: Optional[str] = None
     snapshot_holder_pid: Optional[int] = None
+    # pg_current_snapshot() 落盘的 xmin:xmax:xip，离线核对的依据
+    snapshot_meta: Optional[dict] = None
+    # 墙钟创建时间（重启后仍有意义）；created_at 保留单调时钟用于进程内计时
+    wall_created_at: float = field(default_factory=time.time)
     created_at: float = field(default_factory=time.monotonic)
     tables: dict[str, TableState] = field(default_factory=dict)
     zip_path: Optional[str] = None
+    zip_sha256: Optional[str] = None
+    zip_size: Optional[int] = None
     fail_reason: Optional[str] = None
     # 快照是否已确认失效（holder 连接断开 / PG 报错）
     snapshot_dead: bool = False
+    # 重启恢复标记：本作业是从磁盘恢复的，holder 连接已不存在
+    recovered: bool = False
 
     @staticmethod
     def new() -> "BackupJob":
@@ -108,20 +145,37 @@ class BackupJob:
             "status": self.status.value,
             "snapshot_id": self.snapshot_id,
             "snapshot_holder_pid": self.snapshot_holder_pid,
-            "snapshot_dead": self.snapshot_dead,
+            "snapshot_meta": self.snapshot_meta,
+            "wall_created_at": self.wall_created_at,
+            "created_at": self.created_at,
+            "zip_path": self.zip_path,
+            "zip_sha256": self.zip_sha256,
+            "zip_size": self.zip_size,
             "fail_reason": self.fail_reason,
-            "zip_available": self.zip_path is not None,
-            "tables": {
-                name: {
-                    "table": t.table_name,
-                    "status": t.status.value,
-                    "csv_path": t.csv_path,
-                    "rows_exported": t.rows_exported,
-                    "bytes_exported": t.bytes_exported,
-                    "attempts": t.attempts,
-                    "last_error": t.last_error,
-                    "failed_at_wall": t.failed_at,
-                }
-                for name, t in self.tables.items()
-            },
+            "snapshot_dead": self.snapshot_dead,
+            "recovered": self.recovered,
+            "tables": {name: t.to_dict() for name, t in self.tables.items()},
         }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "BackupJob":
+        job = cls(
+            job_id=data["job_id"],
+            status=JobStatus(data["status"]),
+            snapshot_id=data.get("snapshot_id"),
+            snapshot_holder_pid=data.get("snapshot_holder_pid"),
+            snapshot_meta=data.get("snapshot_meta"),
+            wall_created_at=data.get("wall_created_at", time.time()),
+            created_at=time.monotonic(),
+            zip_path=data.get("zip_path"),
+            zip_sha256=data.get("zip_sha256"),
+            zip_size=data.get("zip_size"),
+            fail_reason=data.get("fail_reason"),
+            snapshot_dead=data.get("snapshot_dead", False),
+            recovered=data.get("recovered", False),
+            tables={
+                name: TableState.from_dict(tdata)
+                for name, tdata in data.get("tables", {}).items()
+            },
+        )
+        return job

@@ -53,3 +53,57 @@ BEGIN
     RETURN p_orders * p_details_per_order;
 END;
 $$;
+
+-- 带批次回执的只追加写入：发布单与明细在**同一事务**内提交，
+-- 返回事务 xid（writer_xid）与两表实际写入的 ID 区间，供按快照核对。
+-- 任何一步失败整体回滚，调用方拿不到回执。
+CREATE OR REPLACE FUNCTION demo_business_write_receipt(p_orders int DEFAULT 5, p_details_per_order int DEFAULT 20)
+RETURNS jsonb
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_max_order     bigint;
+    v_max_detail    bigint;
+    v_order_min     bigint;
+    v_order_max     bigint;
+    v_detail_min    bigint;
+    v_detail_max    bigint;
+    v_i             int;
+    v_d             int;
+BEGIN
+    SELECT COALESCE(MAX(order_id), 0)  INTO v_max_order  FROM publish_orders;
+    SELECT COALESCE(MAX(detail_id), 0) INTO v_max_detail FROM publish_order_details;
+
+    v_order_min := v_max_order + 1;
+    v_detail_min := v_max_detail + 1;
+
+    FOR v_i IN 1..p_orders LOOP
+        v_max_order := v_max_order + 1;
+        INSERT INTO publish_orders(order_id, order_no, channel, status)
+        VALUES (v_max_order, 'PO-' || v_max_order,
+                (ARRAY['web','app','partner'])[1 + (v_max_order % 3)],
+                'PUBLISHED');
+        FOR v_d IN 1..p_details_per_order LOOP
+            v_max_detail := v_max_detail + 1;
+            INSERT INTO publish_order_details(detail_id, order_id, sku, quantity, unit_price)
+            VALUES (v_max_detail, v_max_order,
+                    'SKU-' || (1000 + (v_max_detail % 500)),
+                    1 + (v_max_detail % 9),
+                    ROUND((10 + (v_max_detail % 90))::numeric, 2));
+        END LOOP;
+    END LOOP;
+
+    v_order_max := v_max_order;
+    v_detail_max := v_max_detail;
+
+    RETURN jsonb_build_object(
+        'writer_xid',       txid_current(),
+        'order_id_min',     v_order_min,
+        'order_id_max',     v_order_max,
+        'detail_id_min',    v_detail_min,
+        'detail_id_max',    v_detail_max,
+        'inserted_orders',  v_order_max - v_order_min + 1,
+        'inserted_details', v_detail_max - v_detail_min + 1
+    );
+END;
+$$;

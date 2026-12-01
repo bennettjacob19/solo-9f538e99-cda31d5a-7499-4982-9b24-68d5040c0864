@@ -8,7 +8,9 @@
 
 与离线测试的区别：这里验证的是真实 PG 的
   - pg_export_snapshot / SET TRANSACTION SNAPSHOT 同快照语义；
+  - pg_current_snapshot 的 xmin:xmax:xip 与 txid_current 可见性判断；
   - 备份期间业务写入对快照不可见；
+  - "先 BEGIN、取快照后才 COMMIT" 的写入判 NOT_INCLUDED；
   - 导出连接硬关闭后补读可恢复；
   - pg_terminate_backend 干掉 holder 后整单失败。
 """
@@ -61,14 +63,19 @@ class PgIntegrationCase(unittest.TestCase):
         finally:
             await conn.close()
 
-    async def _business_write(self) -> None:
-        conn = await self.backend._connect()
-        try:
-            async with conn.cursor() as cur:
-                await cur.execute("SELECT demo_business_write(3, 50)")
-            await conn.commit()
-        finally:
-            await conn.close()
+    async def _open_business_tx(self, orders: int = 2, per: int = 10):
+        """开一个不提交的业务事务，返回 (conn, xid)，用于延迟提交场景。"""
+        import psycopg
+        conn = await psycopg.AsyncConnection.connect(DSN, autocommit=False)
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT txid_current()")
+            xid = (await cur.fetchone())[0]
+            await cur.execute(
+                "SELECT r FROM demo_business_write_receipt(%s, %s) AS r",
+                (orders, per),
+            )
+        # 故意不 commit：事务保持在途
+        return conn, int(xid)
 
     @async_test
     async def test_pg_snapshot_isolates_concurrent_writes(self):
@@ -77,9 +84,9 @@ class PgIntegrationCase(unittest.TestCase):
         details_before = await self._table_count("publish_order_details")
 
         job = await self.mgr.create_job()
-        # 导出期间制造业务写入
-        await self._business_write()
-        await self._business_write()
+        # 导出期间制造业务写入（走带回执的正式接口）
+        await self.mgr.business_write(3, 50)
+        await self.mgr.business_write(3, 50)
 
         await _wait_done(job, 30)
         self.assertIs(job.status, JobStatus.SUCCEEDED)
@@ -117,16 +124,58 @@ class PgIntegrationCase(unittest.TestCase):
             self.assertEqual(sorted(zf.namelist()), ["details.csv", "orders.csv"])
 
     @async_test
+    async def test_pg_receipt_verdict_matches_snapshot(self):
+        await self.mgr.start()
+        # 快照前提交：INCLUDED
+        before = await self.mgr.business_write(1, 5)
+        job = await self.mgr.create_job()
+        await _wait_done(job, 30)
+        r_before = self.mgr.verify_receipt(job.job_id, before)
+        self.assertEqual(r_before["verdict"], "INCLUDED")
+        # 核对依据确实是 holder 取到的真实 PG 快照文本
+        self.assertIn(":", r_before["snapshot"])
+        self.assertEqual(r_before["snapshot"], job.snapshot_meta["raw"])
+
+        # 快照后提交：NOT_INCLUDED
+        after = await self.mgr.business_write(1, 5)
+        r_after = self.mgr.verify_receipt(job.job_id, after)
+        self.assertEqual(r_after["verdict"], "NOT_INCLUDED")
+
+    @async_test
+    async def test_pg_commit_after_snapshot_taken_not_included(self):
+        """关键边界：先 BEGIN 的写事务，在取快照之后才 COMMIT。"""
+        await self.mgr.start()
+        # 事务在途（未提交），xid 已分配
+        tx_conn, xid = await self._open_business_tx(2, 8)
+        try:
+            job = await self.mgr.create_job()
+            # holder 快照必须把该在途 xid 列入 xip
+            self.assertIn(str(xid), job.snapshot_meta["raw"])
+            # 取到快照之后才提交
+            await tx_conn.commit()
+        finally:
+            await tx_conn.close()
+
+        await _wait_done(job, 30)
+        result = self.mgr.verify_receipt(job.job_id, {
+            "receipt_id": "pg-late", "writer_xid": xid,
+        })
+        self.assertEqual(result["verdict"], "NOT_INCLUDED")
+
+    @async_test
     async def test_pg_disconnect_retry_uses_same_snapshot(self):
         job = await self.mgr.create_job(fail_tables=["details"])
         await _wait_table(job, "details", TableStatus.FAILED, 30)
         self.assertIn("断线", job.tables["details"].last_error)
 
         snapshot_before = job.snapshot_id
+        meta_before = job.snapshot_meta
         await self.mgr.retry_table(job.job_id, "details")
         await _wait_done(job, 30)
         self.assertIs(job.status, JobStatus.SUCCEEDED)
         self.assertEqual(job.snapshot_id, snapshot_before)
+        # 补读沿用原快照，核对依据不变
+        self.assertEqual(job.snapshot_meta, meta_before)
         # orders 全程只导一次
         self.assertEqual(job.tables["orders"].attempts, 1)
 
@@ -138,6 +187,11 @@ class PgIntegrationCase(unittest.TestCase):
         self.assertIs(job.status, JobStatus.FAILED)
         with self.assertRaises(SnapshotInvalidError):
             await self.mgr.retry_table(job.job_id, "details")
+        # 失败作业无法核对
+        result = self.mgr.verify_receipt(job.job_id, {
+            "receipt_id": "r", "writer_xid": 1,
+        })
+        self.assertEqual(result["verdict"], "CANNOT_VERIFY")
 
 
 async def _wait_table(job, name, status, timeout):

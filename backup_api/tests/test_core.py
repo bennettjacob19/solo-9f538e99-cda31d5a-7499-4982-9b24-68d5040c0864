@@ -196,10 +196,10 @@ class TestBackupFlow(BackupCase):
         await mgr.start()
 
         job = await mgr.create_job()
-        # 导出进行中持续模拟业务写入
+        # 导出进行中持续模拟业务写入（10 单 × 100 明细 = 每次 1000 条明细）
         for _ in range(5):
             await asyncio.sleep(0.02)
-            backend.business_write(orders=10, details=1000)
+            await backend.business_write(orders=10, details_per_order=100)
 
         await _wait_done(job, timeout=10)
         self.assertIs(job.status, JobStatus.SUCCEEDED)

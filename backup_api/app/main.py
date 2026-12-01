@@ -29,9 +29,11 @@ app = FastAPI(
         "- 两张表各走独立连接、复用同一快照，业务写入照常不受影响；\n"
         "- 单表断线后 30 秒补读窗口内可单独重试，已导好的表不重读；\n"
         "- 快照失效或窗口到期 -> 整单失败并释放快照；\n"
-        "- 两份 CSV 齐备才开放 ZIP 下载。"
+        "- 两份 CSV 齐备才开放 ZIP 下载；\n"
+        "- 只追加写入提交成功后返回批次回执，凭回执 + 作业号按 PG 快照核对是否收录，\n"
+        "  核对不扫描 CSV/ZIP 正文，API 重启、源库离线仍可核对并下载原 ZIP。"
     ),
-    version="1.0.0",
+    version="2.0.0",
 )
 
 manager: Optional[BackupManager] = None
@@ -79,6 +81,20 @@ class DisconnectRequest(BaseModel):
 class BusinessWriteRequest(BaseModel):
     orders: int = Field(5, ge=1, le=1000, description="新增发布单数")
     details_per_order: int = Field(20, ge=1, le=500, description="每单明细数")
+
+
+class VerifyRequest(BaseModel):
+    # 推荐：直接粘贴写接口返回的整份回执
+    receipt: Optional[dict] = Field(
+        None,
+        description="批次回执（写接口返回的 receipt 对象，含 writer_xid 与 ID 区间）",
+    )
+    # 也支持只给事务号（回执丢失、手工核对场景）
+    writer_xid: Optional[int] = Field(
+        None, ge=0, le=0xFFFFFFFF,
+        description="写入事务号；与 receipt 二选一，receipt 优先",
+    )
+    receipt_id: Optional[str] = Field(None, description="可选，便于响应里回带")
 
 
 def _require_manager() -> BackupManager:
@@ -202,27 +218,50 @@ async def download_zip(job_id: str):
     )
 
 
-# ---------------- 业务写入演示 ----------------
+# ---------------- 业务写入（只追加，提交成功才给回执） ----------------
 
-@app.post("/demo/business-write", tags=["演示"],
-          summary="模拟业务持续写入（备份期间调用，验证快照不受影响）")
+@app.post("/demo/business-write", tags=["批次回执"],
+          summary="只追加样例写入：单事务提交发布单+明细，成功才返回批次回执")
 async def demo_business_write(req: BusinessWriteRequest):
-    assert backend is not None
-    conn = await backend._connect()
+    mgr = _require_manager()
     try:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "SELECT demo_business_write(%s, %s)",
-                (req.orders, req.details_per_order),
-            )
-            rows = (await cur.fetchone())[0]
-        await conn.commit()
-        return {"inserted_detail_rows": rows}
+        receipt = await mgr.business_write(req.orders, req.details_per_order)
     except Exception as exc:
-        await conn.rollback()
+        # 事务回滚，无回执产生
         raise _http_error(exc, 500)
-    finally:
-        await conn.close()
+    return {"committed": True, "receipt": receipt}
+
+
+@app.get("/receipts", tags=["批次回执"], summary="列出全部批次回执（只增台账）")
+async def list_receipts():
+    return _require_manager().list_receipts()
+
+
+# ---------------- 快照核对 ----------------
+
+@app.post("/jobs/{job_id}/verify", tags=["核对"],
+          summary="按作业实际使用的 PG 快照核对批次是否收录（离线可查、不扫正文）")
+async def verify_receipt(job_id: str, req: VerifyRequest):
+    mgr = _require_manager()
+    try:
+        mgr.get_job(job_id)
+    except KeyError:
+        raise HTTPException(404, "job 不存在")
+
+    receipt: dict = dict(req.receipt) if req.receipt else {}
+    if req.writer_xid is not None:
+        receipt.setdefault("writer_xid", req.writer_xid)
+    if req.receipt_id is not None:
+        receipt.setdefault("receipt_id", req.receipt_id)
+    if "writer_xid" not in receipt:
+        raise HTTPException(
+            422,
+            "缺少 writer_xid：请在 receipt 中粘贴整份批次回执，或直接传 writer_xid",
+        )
+    try:
+        return mgr.verify_receipt(job_id, receipt)
+    except ValueError as exc:
+        raise _http_error(exc, 422)
 
 
 @app.get("/health", tags=["查询"], summary="健康检查")
@@ -237,4 +276,5 @@ async def health():
             await conn.close()
         return {"status": "ok", "db": "reachable"}
     except Exception as exc:
-        raise HTTPException(503, f"db unreachable: {exc}")
+        # 源库离线不影响已完成备份的核对与下载，健康检查单独暴露 db 状态
+        return {"status": "degraded", "db": f"unreachable: {exc}"}

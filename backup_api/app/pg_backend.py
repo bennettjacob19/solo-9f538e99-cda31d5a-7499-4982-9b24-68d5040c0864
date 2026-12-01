@@ -49,17 +49,25 @@ class PgBackend:
 
     # ---------------- 快照 ----------------
 
-    async def acquire_snapshot(self) -> tuple[str, int]:
+    async def acquire_snapshot(self) -> tuple[str, int, str]:
+        """返回 (snapshot_id, holder pid, pg_current_snapshot 文本)。
+
+        快照文本形如 xmin:xmax:xip，落盘后核对仅凭它做可见性算术判断，
+        无需保留连接、无需源库在线。
+        """
         conn = await self._connect()
         try:
             async with conn.cursor() as cur:
                 await cur.execute(
                     "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"
                 )
-                await cur.execute("SELECT pg_export_snapshot(), pg_backend_pid()")
-                snapshot_id, pid = await cur.fetchone()  # type: ignore[misc]
+                await cur.execute(
+                    "SELECT pg_export_snapshot(), pg_backend_pid(), "
+                    "pg_current_snapshot()::text"
+                )
+                snapshot_id, pid, snapshot_text = await cur.fetchone()  # type: ignore[misc]
             self._holders[snapshot_id] = conn
-            return snapshot_id, int(pid)
+            return snapshot_id, int(pid), str(snapshot_text)
         except Exception:
             try:
                 await conn.close()
@@ -185,6 +193,30 @@ class PgBackend:
         # HEADER 占一行，数据行数 = 换行数 - 1（COPY CSV 每行结尾都有换行）
         data_rows = max(0, rows - 1)
         return ExportResult(rows=data_rows, size_bytes=size)
+
+    # ---------------- 只追加样例写入 ----------------
+
+    async def business_write(self, orders: int, details_per_order: int) -> dict:
+        """单事务追加发布单与明细，COMMIT 成功后才返回含 writer_xid 的回执信息。
+
+        走样例库函数 demo_business_write_receipt()：追加区间与本事务 xid
+        在同一个事务内取得，失败则整体回滚、不产生任何回执。
+        """
+        conn = await self._connect()
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT r FROM demo_business_write_receipt(%s, %s) AS r",
+                    (orders, details_per_order),
+                )
+                info = (await cur.fetchone())[0]
+            await conn.commit()
+            return info
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
 
     async def terminate_holder(self, job: BackupJob) -> None:
         """kill_snapshot 的真实实现：pg_terminate_backend 干掉 holder。"""
